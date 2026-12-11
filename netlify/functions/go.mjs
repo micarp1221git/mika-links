@@ -39,9 +39,9 @@ async function countHit(slug) {
 // 2026-09-30 作業台（媒体別ダッシュボード）にも1本投げる。送るのはスラッグ・転送先の ?f=・訪問者のハッシュ（IP+UA+日）だけ。
 //   生IP・名前・メールは送らない。鍵は要らない（作業台の /api/beacon は公開の口で、受ける値を絞っている）
 const BEACON = "https://sagyoudai.micarp1221.workers.dev/api/beacon";
-async function sendBeacon(slug, dest, req) {
-  let f = "";
-  try { f = (new URL(dest).searchParams.get("f") || ""); } catch (e) {}
+async function sendBeacon(slug, dest, req, fOver = "") {
+  let f = fOver;
+  if (!f) { try { f = (new URL(dest).searchParams.get("f") || ""); } catch (e) {} }
   const ip = req.headers.get("x-nf-client-connection-ip") || req.headers.get("x-forwarded-for") || "";
   const ua = req.headers.get("user-agent") || "";
   const h = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(`${ip}|${ua}|${jstDay()}`));
@@ -50,11 +50,11 @@ async function sendBeacon(slug, dest, req) {
 }
 
 // 計測が落ちても転送は必ず通す。0.8秒で見切る（Blobsが遅い日に人を待たせない）
-async function tally(slug, dest = "", req = null) {
+async function tally(slug, dest = "", req = null, fOver = "") {
   let timer;
   try {
     const jobs = [countHit(slug).catch(() => {})];
-    if (req) jobs.push(sendBeacon(slug, dest, req).catch(() => {}));
+    if (req) jobs.push(sendBeacon(slug, dest, req, fOver).catch(() => {}));
     await Promise.race([Promise.all(jobs), new Promise((r) => { timer = setTimeout(r, 800); })]);
   } catch (e) { /* 数えられなくても転送は続ける */ }
   clearTimeout(timer);
@@ -286,6 +286,9 @@ td.z{color:#DCD2CE}
   return new Response(html, { status: 200, headers: { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" } });
 }
 
+const MEDIA = new Set(["x", "threads", "insta", "note", "substack", "voicy", "standfm", "spotify", "youtube", "line", "mail", "udemy", "brain", "profile"]);
+const OWN = /(^|\.)micarp1221git\.github\.io$|(^|\.)systeme\.io$/;
+
 export default async (req) => {
   const url = new URL(req.url);
   const slug = url.pathname.split("/").filter(Boolean).pop() || "";
@@ -293,14 +296,24 @@ export default async (req) => {
   try {
     if (slug === "hits") return await hitsPage(url);
     if (slug === "udemy") { await tally("udemy"); return await udemyPage(); }
+    // 2026-12-11 「<スラッグ>-<媒体>」（例: mailmag-standfm・udemy-spotify）は、スプシに行が無くても元のスラッグへ送り、媒体の印を付けて数える。
+    //   みかさん「印なしが多いのを、なんとかしないと」。配信の概要欄の mailmag・udemy に媒体の印が無く、どこで押されたか分からなかった。
+    //   スプシに同じ名前の行があれば、そちらが先（今までどおり）。
+    const m = slug.match(/^(.+)-([a-z0-9]+)$/);
+    const med = m && MEDIA.has(m[2]) ? m[2] : "";
+    if (med && m[1] === "udemy") { await tally(slug, "", req, med); return await udemyPage(); }
     const res = await fetch(REDIRECT_TSV, { headers: { "cache-control": "no-cache" } });
     const tsv = await res.text();
-    for (const line of tsv.split("\n").slice(1)) {
-      const [s, dest] = line.split("\t");
-      if (s && s.trim() === slug && dest && dest.trim().startsWith("http")) {
-        await tally(slug, dest.trim(), req);
-        return Response.redirect(dest.trim(), 302);
-      }
+    const rows = tsv.split("\n").slice(1).map((l) => l.split("\t")).filter(([s, d]) => s && d && d.trim().startsWith("http")).map(([s, d]) => [s.trim(), d.trim()]);
+    const hit = rows.find(([s]) => s === slug);
+    if (hit) { await tally(slug, hit[1], req); return Response.redirect(hit[1], 302); }
+    const base = med ? rows.find(([s]) => s === m[1]) : null;
+    if (base) {
+      let dest = base[1];
+      // 自分のページ（申込・登録）にだけ ?f= を足す。外のサービス（note・Voicy・LINE など）の行き先は変えない
+      try { const u = new URL(dest); if (OWN.test(u.hostname) && !u.searchParams.get("f")) { u.searchParams.set("f", med); dest = u.toString(); } } catch (e) {}
+      await tally(slug, dest, req, med);
+      return Response.redirect(dest, 302);
     }
   } catch (e) { /* スプシが読めないときは404へ */ }
   return NOT_FOUND();
